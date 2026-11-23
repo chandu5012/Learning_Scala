@@ -1,0 +1,623 @@
+# Implement Global CELM – US to EU Snowflake Data Exchange
+
+## Role
+
+Act as a Principal Snowflake Architect, Senior dbt Engineer, and GitHub Actions Engineer.
+
+Implement a production-quality Global CELM solution for Vertex eInvoice Phase 1 to support VVC across the US and EU Snowflake accounts.
+
+**CRITICAL: Preserve all existing CELM processes. Existing workflows must continue running only existing CELM models. The new Global CELM workflow must run only the new Global CELM models.**
+
+Do not deploy automatically.
+
+---
+
+## 1. Existing repositories and architecture
+
+### Repository: `vdf-celm-pipeline`
+
+This repository manages existing CELM dbt transformations.
+
+It contains:
+
+- `.github/workflows/`
+- `models/`
+- `macros/`
+- `snapshots/`
+- `tests/`
+- `dbt_project.yml`
+- `profiles.yml`
+- `requirements.txt`
+
+Existing CELM deployments support DEV, QA, and STG.
+
+The existing GitHub Actions workflow accepts inputs such as:
+
+- Environment
+- Snowflake role
+- Snowflake warehouse
+- Snowflake database
+- Snowflake schema
+- dbt model selection
+- Full refresh
+- dbt seed
+
+### Repository: `vdf-celm-infra`
+
+This repository manages only:
+
+- Snowflake databases
+- Schemas
+- Roles
+- Required grants
+
+The CELM semantic databases already exist in both US and EU Snowflake accounts.
+
+Do not recreate them.
+
+### Snowflake regions
+
+- US: `us-east-2`
+- EU: `eu-central-1`
+
+Use the actual account identifiers and environment configurations from the repository or deployment settings.
+
+Do not invent credentials, account names, roles, warehouses, or secrets.
+
+---
+
+## 2. Business requirement
+
+Implement Nancy's Global CELM architecture:
+
+US CELM Semantic → US CELM Identifiers → Snowflake Cross-Region Data Exchange → EU Shared Database → UNION with EU CELM Semantic → Global CELM View → VVC.
+
+The Global CELM model must support tenant identification and DF Client Control ID mapping for VVC.
+
+Target data freshness: approximately 15 minutes.
+
+Do not include Fivetran changes.
+
+### Confirmed design decisions
+
+1. Reuse the existing US CELM semantic database.
+2. Reuse the existing EU CELM semantic database.
+3. Create a new US identifiers table from Nancy's 16-field SQL.
+4. Share only approved US identifier data with EU Snowflake.
+5. Use Snowflake cross-region private listing/data exchange.
+6. Do not copy shared US data into the EU RAW database.
+7. Consume the US identifiers through a read-only shared database in EU.
+8. Create the final Global CELM object as a VIEW in the existing EU semantic database.
+9. Combine shared US identifiers with EU CELM identifiers.
+10. Do not modify existing CELM pipelines or transformations.
+
+---
+
+## 3. Mandatory repository inspection
+
+Before implementing anything:
+
+1. Inspect `dbt_project.yml`.
+2. Inspect `profiles.yml`.
+3. Inspect all existing GitHub Actions workflows.
+4. Inspect the existing `models/` directory.
+5. Identify existing CELM model selection behavior.
+6. Identify current Snowflake account connection configuration.
+7. Identify existing DEV, QA, STG, and PROD conventions.
+8. Identify the dbt and Snowflake adapter versions.
+9. Identify existing custom dbt macros.
+10. Identify the existing authentication method.
+11. Determine whether the existing workflow executes all enabled dbt models.
+12. Identify existing model dependencies.
+13. Verify that new Global CELM models can be isolated without modifying existing models or workflows.
+
+Provide a repository analysis before implementing code.
+
+Do not change existing files without explicit approval.
+
+---
+
+## 4. Most important requirement – dbt model isolation
+
+The existing CELM process must not execute the new Global CELM models.
+
+The new Global CELM process must not execute existing CELM models.
+
+Expected behavior:
+
+| Workflow | Existing CELM Models | Global CELM Models |
+|---|---|---|
+| Existing CELM workflow | RUN | DO NOT RUN |
+| New Global CELM workflow | DO NOT RUN | RUN |
+
+### Required implementation
+
+Create all new models under a dedicated folder:
+
+`models/global_celm/`
+
+Configure the new models to be disabled by default.
+
+Example:
+
+```sql
+{{ config(
+    enabled=var('global_celm_enabled', false)
+) }}
+```
+
+The existing workflow must continue operating without passing this variable.
+
+Even if the existing workflow executes:
+
+```bash
+dbt run
+```
+
+the new Global CELM models must remain disabled.
+
+The new workflow must explicitly enable them:
+
+```bash
+dbt run \
+  --select us_celm_identifiers \
+  --vars '{"global_celm_enabled": true}'
+```
+
+For EU:
+
+```bash
+dbt run \
+  --select global_celm_identifiers \
+  --vars '{"global_celm_enabled": true}'
+```
+
+Do not use selectors such as:
+
+```bash
+dbt run --select +us_celm_identifiers
+```
+
+because this may execute existing upstream CELM models.
+
+### Mandatory validation
+
+Verify using `dbt ls` that:
+
+- Existing CELM execution excludes both new Global CELM models.
+- US Global CELM execution selects only the US identifiers model.
+- EU Global CELM execution selects only the EU Global CELM model.
+- Existing models remain enabled and unchanged.
+
+Be aware that `enabled` is evaluated during dbt parsing. Verify the isolation behavior against the actual project's configuration.
+
+If the isolation cannot be demonstrated, stop and report the issue.
+
+---
+
+## 5. US Snowflake – Create US CELM identifiers table
+
+Create:
+
+`models/global_celm/us_celm_identifiers.sql`
+
+### Destination
+
+Database: `DB_DEV_CELM_SEMANTIC`
+
+Schema: `OMS`
+
+Table: `US_CELM_IDENTIFIERS`
+
+The database and schema already exist.
+
+Make database naming environment-aware.
+
+### Nancy's SQL – preserve all 16 fields
+
+```sql
+SELECT
+    O.ORGANIZATION_ID,
+    O.PROFISEE_MASTER_ID,
+    O.CREATED_AT_UTC AS ORG_CREATED_AT_UTC,
+    O.DP_UPDATED_TIME AS ORG_DP_UPDATED_TIME,
+
+    S.SEGMENT_ID,
+    S.SEGMENT_NAME,
+    S.SEGMENT_TYPE,
+    S.CREATED_AT_UTC AS SEG_CREATED_AT_UTC,
+    S.DP_UPDATED_TIME AS SEG_DP_UPDATED_TIME,
+
+    E.ENVIRONMENT_ID,
+    E.ENVIRONMENT_NAME,
+    E.ENVIRONMENT_TYPE,
+    E.CREATED_AT_UTC AS ENV_CREATED_AT_UTC,
+    E.DP_UPDATED_TIME AS ENV_DP_UPDATED_TIME,
+
+    C.CLIENTID,
+    C.DFCLIENTCONTROLID
+
+FROM DB_DEV_CELM_SEMANTIC.OMS.ENVIRONMENT E
+
+JOIN DB_DEV_CELM_SEMANTIC.OMS.SEGMENT S
+    ON S.SEGMENT_ID = E.SEGMENT_ID
+
+JOIN DB_DEV_CELM_SEMANTIC.OMS.ORGANIZATION O
+    ON O.ORGANIZATION_ID = S.ORGANIZATION_ID
+
+LEFT JOIN
+    DB_DEV_CLIENTCONFIGURATION_SEMANTIC.CLIENT.CLIENT C
+    ON UPPER(C.TENANTID) =
+       UPPER(E.ENVIRONMENT_ID)
+```
+
+### Requirements
+
+- Preserve all 16 fields and aliases.
+- Preserve Nancy's join logic.
+- Reuse existing semantic tables.
+- Do not modify existing source models.
+- Materialize as a table initially.
+- Avoid unnecessary full-refresh operations.
+- Investigate incremental materialization only after validating a unique key and deletion handling.
+- Make source database names configurable by environment.
+- Add tests for duplicate and missing mappings.
+- Preserve required sharing grants during refresh.
+- Validate the approved cross-region column list before publishing.
+
+The model must be disabled by default and enabled only by the Global CELM workflow.
+
+---
+
+## 6. US-to-EU Snowflake Data Exchange
+
+Implement or generate the scripts required for Snowflake cross-region Data Exchange.
+
+### US provider
+
+- Create a share for the approved US identifiers dataset.
+- Grant only necessary privileges.
+- Configure a private listing for the authorized EU consumer account.
+- Enable cross-region auto-fulfillment where supported.
+- Target a 10-minute refresh interval.
+- Avoid exposing unrelated US CELM tables.
+- Require approval for all cross-region columns.
+
+### EU consumer
+
+- Consume the private listing.
+- Expose the US identifiers through a read-only shared database.
+- Use a configurable shared database name, such as `US_CELM_SHARED`.
+- Configure the necessary read access for the EU dbt role.
+
+### Ownership and implementation
+
+`vdf-celm-infra` is responsible only for database, schema, role, and grant management.
+
+Do not introduce Data Exchange management into its existing Terraform modules without approval.
+
+Keep Data Exchange SQL scripts separate from dbt transformations.
+
+Verify the Snowflake SQL syntax and required account-level privileges.
+
+If cross-region Data Exchange deployment cannot be safely automated from this repository, generate the scripts and document the required external deployment steps.
+
+Do not automatically publish listings or execute account-level changes.
+
+---
+
+## 7. EU Snowflake – Create Global CELM view
+
+Create:
+
+`models/global_celm/global_celm_identifiers.sql`
+
+### Destination
+
+Database: `DB_DEV_CELM_SEMANTIC`
+
+Schema: `OMS`
+
+View: `GLOBAL_CELM_IDENTIFIERS`
+
+The EU semantic database already exists.
+
+### Source 1 – Shared US CELM
+
+Example:
+
+`US_CELM_SHARED.OMS.US_CELM_IDENTIFIERS`
+
+The actual database and schema names must be configurable.
+
+### Source 2 – EU CELM semantic data
+
+Identify the existing EU semantic source tables.
+
+Do not assume that an `EU_CELM_IDENTIFIERS` table already exists.
+
+If necessary, create an equivalent EU identifier model using the approved 16-field mapping logic.
+
+### Final transformation
+
+```sql
+SELECT
+    -- All 16 approved columns
+FROM US_CELM_SHARED.OMS.US_CELM_IDENTIFIERS
+
+UNION
+
+SELECT
+    -- Corresponding EU CELM columns
+FROM EU_CELM_IDENTIFIERS
+```
+
+### Requirements
+
+- Materialize as a VIEW.
+- Do not create a physical Global CELM table.
+- Do not copy US identifiers into EU RAW.
+- Preserve the required 16-column structure.
+- Explicitly select all columns.
+- Ensure matching column types and order.
+- Validate duplicates and conflicting tenant mappings.
+- Confirm whether UNION or UNION ALL is required.
+- Ensure the view reads the latest data available in the shared database.
+- Do not modify existing EU CELM models.
+
+The EU model must be disabled by default and enabled only through the new workflow.
+
+---
+
+## 8. Create independent GitHub Actions workflow
+
+Create:
+
+`.github/workflows/global-celm.yml`
+
+Do not modify existing workflow files.
+
+### Workflow inputs
+
+Support:
+
+- Environment: DEV, QA, STG, PROD.
+- Run US identifiers model.
+- Run EU Global CELM model.
+- Validation-only mode, where practical.
+
+Initially enable only manual execution using `workflow_dispatch`.
+
+Do not add automatic triggers until the deployment is validated.
+
+### Job 1 – US Global CELM
+
+1. Checkout repository.
+2. Set up the existing supported Python and dbt versions.
+3. Configure US Snowflake credentials.
+4. Run `dbt debug`.
+5. Run `dbt deps` if required.
+6. Execute only `us_celm_identifiers`.
+7. Run its dbt tests.
+8. Validate the table and row count.
+9. Report success or failure.
+
+### Job 2 – EU Global CELM
+
+1. Checkout repository.
+2. Configure EU Snowflake credentials.
+3. Run `dbt debug`.
+4. Validate the US shared database is accessible.
+5. Validate the shared identifiers table.
+6. Check data freshness where reliable metadata exists.
+7. Execute only `global_celm_identifiers`.
+8. Run its dbt tests.
+9. Validate the final EU Global CELM view.
+10. Report success or failure.
+
+Do not run existing CELM models as part of these jobs.
+
+Do not assume US job completion guarantees cross-region replication completion.
+
+### Authentication
+
+Reuse existing approved authentication patterns.
+
+Do not hardcode credentials.
+
+Use separate US and EU Snowflake account configuration.
+
+Use environment-specific secrets and variables.
+
+Do not modify existing secrets.
+
+---
+
+## 9. Refresh and scheduling
+
+Target end-to-end freshness: approximately 15 minutes.
+
+Design the process so that:
+
+1. Existing US CELM pipelines continue updating their semantic tables.
+2. The new US identifiers model reads the latest committed semantic data.
+3. The US identifiers dataset refreshes independently.
+4. Snowflake cross-region auto-fulfillment makes approved updates available in EU.
+5. The EU Global CELM view reads the refreshed shared data.
+
+The EU view should not require a dbt rebuild for every source update.
+
+Provide a refresh strategy for the US identifiers model that does not modify existing CELM schedules.
+
+Evaluate whether GitHub Actions scheduling is sufficient or whether another approved scheduler is required.
+
+Monitor:
+
+- US identifiers refresh success.
+- Cross-region data freshness.
+- Missing tenant mappings.
+- Duplicate tenant mappings.
+- Failed executions.
+- EU shared-data accessibility.
+
+A 10-minute auto-fulfillment schedule does not guarantee 15-minute end-to-end freshness. Measure the complete process.
+
+---
+
+## 10. Tests and validation
+
+Create appropriate dbt tests and SQL validation queries.
+
+Validate:
+
+1. All 16 expected fields.
+2. Correct joins.
+3. Tenant ID mapping.
+4. DF Client Control ID mapping.
+5. Duplicate tenant mappings.
+6. Missing client mappings.
+7. US and EU data compatibility.
+8. UNION output correctness.
+9. Cross-region data availability.
+10. Data freshness.
+11. Correct VVC access permissions.
+12. Existing CELM workflow isolation.
+
+### Mandatory isolation verification
+
+Run or prepare equivalent checks:
+
+```bash
+dbt ls --resource-type model
+```
+
+Confirm new models are excluded when the Global CELM variable is not enabled.
+
+For US:
+
+```bash
+dbt ls \
+  --select us_celm_identifiers \
+  --vars '{"global_celm_enabled": true}'
+```
+
+For EU:
+
+```bash
+dbt ls \
+  --select global_celm_identifiers \
+  --vars '{"global_celm_enabled": true}'
+```
+
+Use the correct regional target and environment configuration for each check.
+
+Verify that the new workflow does not select existing models.
+
+---
+
+## 11. Proposed repository structure
+
+Adapt this structure to existing conventions:
+
+```text
+vdf-celm-pipeline/
+│
+├── .github/
+│   └── workflows/
+│       ├── existing-workflows.yml
+│       └── global-celm.yml
+│
+├── models/
+│   └── global_celm/
+│       ├── us_celm_identifiers.sql
+│       ├── global_celm_identifiers.sql
+│       └── schema.yml
+│
+├── tests/
+│   └── global_celm/
+│       └── ...
+│
+├── global_celm_config/
+│   └── profiles.yml
+│
+└── sql/
+    └── global_celm_exchange/
+        ├── provider.sql
+        ├── consumer.sql
+        └── validation.sql
+```
+
+The existing workflow filename is illustrative. Do not rename or replace existing workflow files.
+
+Only create a dedicated profile if necessary.
+
+---
+
+## 12. Deployment sequence
+
+Implement the following sequence:
+
+1. Inspect existing repository configuration.
+2. Verify existing model isolation.
+3. Create the US identifiers dbt model.
+4. Validate Nancy's 16-field result.
+5. Confirm approved cross-region columns.
+6. Configure US-to-EU Snowflake Data Exchange.
+7. Consume the US shared data in EU.
+8. Validate EU shared-data availability.
+9. Create the EU Global CELM view.
+10. Validate US and EU tenant mappings.
+11. Validate VVC access.
+12. Enable the approved refresh process.
+13. Monitor data freshness.
+
+Do not automatically deploy.
+
+---
+
+## 13. Expected deliverables
+
+Provide:
+
+1. Existing repository analysis.
+2. Architecture summary.
+3. New dbt model files.
+4. dbt tests and schema YAML.
+5. New isolated GitHub Actions workflow.
+6. US and EU connection configuration.
+7. Snowflake Data Exchange SQL scripts or deployment instructions.
+8. Environment-specific variables.
+9. Refresh strategy.
+10. Validation SQL.
+11. Rollback instructions.
+12. Deployment checklist.
+13. Complete Git diff summary.
+14. Evidence that existing CELM models and workflows remain unchanged.
+
+---
+
+## 14. Final mandatory instructions
+
+**The existing CELM workflow must run only existing CELM models.**
+
+**The new Global CELM workflow must run only Global CELM models.**
+
+The new models must be disabled by default.
+
+The new workflow must explicitly enable and select them.
+
+Do not modify existing workflow YAML files, existing model SQL, existing deployment triggers, or existing Snowflake objects.
+
+Do not create duplicate databases or schemas.
+
+Do not modify Fivetran.
+
+Do not copy shared US identifiers into EU RAW.
+
+Do not automatically execute Snowflake-changing commands, publish listings, or trigger GitHub Actions workflows.
+
+Before implementation, show the proposed file changes and identify any risks.
+
+After implementation, provide the exact Git diff and dbt model-selection validation results.
+
+**Final goal: Deliver a fully isolated Global CELM process for VVC while ensuring all existing US and EU CELM pipelines continue operating exactly as before.**
